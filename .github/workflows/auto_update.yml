@@ -1,0 +1,158 @@
+name: "Auto Update"
+
+# Looks up the newest OOS and COS builds, resolves their download URLs and
+# dispatches "Update Module" with them, then waits for that run to finish.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_suffix:
+        description: "Optional suffix appended to the OOS version for the tag (e.g., -r2)"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Resolve and verify everything but do not dispatch Update Module"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: auto-update
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION_SUFFIX: ${{ inputs.version_suffix }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install cryptography
+
+      - name: Query OTA servers
+        env:
+          OTA_SEED_OOS: ${{ vars.OTA_SEED_OOS }}
+          OTA_SEED_COS: ${{ vars.OTA_SEED_COS }}
+        run: python3 .github/scripts/ota_query.py query --out ota.json
+
+      - name: Check release tag
+        id: tag
+        run: |
+          if ! [[ "$VERSION_SUFFIX" =~ ^[A-Za-z0-9._-]*$ ]]; then
+            echo "version_suffix may only contain letters, digits, '.', '_' and '-'." >&2
+            exit 1
+          fi
+          for dev in oos cos; do
+            if [ "$(jq -r ".$dev.found" ota.json)" != "true" ]; then
+              echo "No $dev build newer than the seed was found." >&2
+              exit 1
+            fi
+          done
+
+          oos_version=$(jq -r '.oos.version' ota.json)
+          cos_version=$(jq -r '.cos.version' ota.json)
+          release_tag="${oos_version}${VERSION_SUFFIX}"
+          {
+            echo "oos_version=$oos_version"
+            echo "cos_version=$cos_version"
+            echo "release_tag=$release_tag"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Auto Update"
+            echo
+            python3 .github/scripts/ota_query.py table ota.json
+            echo
+            echo "OOS version \`$oos_version\`, COS version \`$cos_version\`, release tag \`$release_tag\`."
+            echo
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+          # Same test as the check-tag job of update_module.yml.
+          if git ls-remote --tags origin | grep -q "refs/tags/${release_tag}$"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "**Nothing to do:** tag \`$release_tag\` already exists. Pass a \`version_suffix\` to build it again." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve URLs and dispatch Update Module
+        id: dispatch
+        if: steps.tag.outputs.exists == 'false'
+        env:
+          OOS_VERSION: ${{ steps.tag.outputs.oos_version }}
+          COS_VERSION: ${{ steps.tag.outputs.cos_version }}
+        run: |
+          # COS last: its signed CDN URL expires within minutes.
+          oos_url=$(python3 .github/scripts/ota_query.py resolve ota.json oos)
+          cos_url=$(python3 .github/scripts/ota_query.py resolve ota.json cos)
+
+          {
+            echo "### Update Module inputs"
+            echo
+            echo "| Input | Value |"
+            echo "|---|---|"
+            echo "| oos_version | \`$OOS_VERSION\` |"
+            echo "| version_suffix | \`$VERSION_SUFFIX\` |"
+            echo "| oos_ota_url | \`$oos_url\` |"
+            echo "| cos_version | \`$COS_VERSION\` |"
+            echo "| cos_ota_url | \`$cos_url\` |"
+            echo "| ref | \`$DEFAULT_BRANCH\` |"
+            echo
+            echo "Both URLs answered 206 with a ZIP header and the catalog size."
+            echo
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "**Dry run:** Update Module was not dispatched." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          gh workflow run update_module.yml --ref "$DEFAULT_BRANCH" \
+            -f oos_version="$OOS_VERSION" \
+            -f version_suffix="$VERSION_SUFFIX" \
+            -f oos_ota_url="$oos_url" \
+            -f cos_version="$COS_VERSION" \
+            -f cos_ota_url="$cos_url"
+          echo "since=$since" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for Update Module
+        if: steps.dispatch.outputs.since != ''
+        env:
+          SINCE: ${{ steps.dispatch.outputs.since }}
+        run: |
+          run_id=""
+          for _ in $(seq 1 30); do
+            run_id=$(gh run list --workflow=update_module.yml --event workflow_dispatch \
+                --limit 20 --json databaseId,createdAt \
+              | jq -r --arg since "$SINCE" \
+                  '[.[] | select(.createdAt >= $since)] | sort_by(.createdAt) | first | .databaseId // empty')
+            [ -n "$run_id" ] && break
+            sleep 10
+          done
+          if [ -z "$run_id" ]; then
+            echo "Dispatched Update Module but no run created after $SINCE appeared." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id"
+          echo "Update Module run: $run_url" | tee -a "$GITHUB_STEP_SUMMARY"
+          gh run watch "$run_id" --exit-status --interval 60

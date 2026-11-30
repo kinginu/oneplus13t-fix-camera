@@ -1,0 +1,144 @@
+name: "Check Latest OTA"
+
+# Looks up the newest OOS and COS builds once a day and opens an issue
+# when they are not released here yet. It never commits or dispatches.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    # The cron only acts in the production repo; manual runs work in any copy.
+    if: github.event_name != 'schedule' || github.repository == 'kinginu/oneplus13t-fix-camera'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install cryptography
+
+      - name: Query OTA servers
+        env:
+          OTA_SEED_OOS: ${{ vars.OTA_SEED_OOS }}
+          OTA_SEED_COS: ${{ vars.OTA_SEED_COS }}
+        run: python3 .github/scripts/ota_query.py query --out ota.json
+
+      - name: Compare with releases
+        id: compare
+        run: |
+          oos_found=$(jq -r '.oos.found' ota.json)
+          cos_found=$(jq -r '.cos.found' ota.json)
+          oos_version=$(jq -r '.oos.version // ""' ota.json)
+          cos_version=$(jq -r '.cos.version // ""' ota.json)
+          last_cos=$(yq -r '.[-1].cos_version // ""' .github/logs/ota_history.yml)
+          last_oos=$(yq -r '.[-1].oos_version // ""' .github/logs/ota_history.yml)
+
+          oos_note="" cos_note="" new=false needs_suffix=false
+          if [ "$oos_found" != "true" ] || [ "$cos_found" != "true" ]; then
+            [ "$oos_found" = "true" ] || oos_note="nothing newer than the seed"
+            [ "$cos_found" = "true" ] || cos_note="nothing newer than the seed"
+          else
+            if git ls-remote --tags origin | grep -q "refs/tags/${oos_version}$"; then
+              oos_note="tag exists"
+            else
+              oos_note="new (no tag)"
+              new=true
+            fi
+            if [ "$cos_version" != "$last_cos" ]; then
+              cos_note="new (history has ${last_cos:-nothing})"
+              if [ "$new" = "false" ]; then
+                needs_suffix=true
+              fi
+              new=true
+            else
+              cos_note="already in history"
+            fi
+          fi
+
+          {
+            echo "new=$new"
+            echo "needs_suffix=$needs_suffix"
+            echo "oos_version=$oos_version"
+            echo "cos_version=$cos_version"
+          } >> "$GITHUB_OUTPUT"
+
+          python3 .github/scripts/ota_query.py table ota.json \
+            --note "oos=$oos_note" --note "cos=$cos_note" > table.md
+
+          {
+            echo "## Latest OTA"
+            echo
+            cat table.md
+            echo
+            echo "Newest ota_history.yml entry: OOS \`${last_oos:-none}\`, COS \`${last_cos:-none}\`."
+            echo
+            if [ "$oos_found" != "true" ] || [ "$cos_found" != "true" ]; then
+              echo "**Incomplete:** at least one device returned nothing newer than its seed, so no issue is opened."
+            elif [ "$new" = "true" ]; then
+              echo "**New OTA available.**"
+              if [ "$needs_suffix" = "true" ]; then
+                echo
+                echo "The OOS tag \`$oos_version\` already exists, only the COS build is new. Run auto_update with a \`version_suffix\` (for example \`-r2\`)."
+              fi
+            else
+              echo "Nothing new."
+            fi
+          } > summary.md
+          tee -a "$GITHUB_STEP_SUMMARY" < summary.md
+
+      - name: Open issue
+        if: steps.compare.outputs.new == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OOS_VERSION: ${{ steps.compare.outputs.oos_version }}
+          COS_VERSION: ${{ steps.compare.outputs.cos_version }}
+          NEEDS_SUFFIX: ${{ steps.compare.outputs.needs_suffix }}
+        run: |
+          title="New OTA available: $OOS_VERSION / $COS_VERSION"
+
+          # Listing (not search) sees issues created moments ago.
+          if gh issue list --state all --limit 1000 --json title \
+              | jq -e --arg t "$title" 'any(.[]; .title == $t)' > /dev/null; then
+            echo "Issue \"$title\" already exists, not opening another." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ "$NEEDS_SUFFIX" = "true" ]; then
+            dispatch="gh workflow run auto_update.yml -R \"$GITHUB_REPOSITORY\" -f version_suffix=-r2"
+          else
+            dispatch="gh workflow run auto_update.yml -R \"$GITHUB_REPOSITORY\""
+          fi
+
+          {
+            cat table.md
+            echo
+            if [ "$NEEDS_SUFFIX" = "true" ]; then
+              echo "The OOS tag \`$OOS_VERSION\` already exists, only the COS build is new, so a \`version_suffix\` is needed."
+              echo
+            fi
+            echo "To build the module, run the **auto_update** workflow manually (Actions > Auto Update > Run workflow), optionally with \`dry_run\` first:"
+            echo
+            echo '```sh'
+            echo "gh workflow run auto_update.yml -R \"$GITHUB_REPOSITORY\" -f dry_run=true"
+            echo "$dispatch"
+            echo '```'
+            echo
+            echo "Found by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > issue.md
+
+          url=$(gh issue create --title "$title" --body-file issue.md)
+          echo "Opened $url" | tee -a "$GITHUB_STEP_SUMMARY"
